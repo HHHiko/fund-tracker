@@ -23,52 +23,55 @@ function init() {
 // ==================== 数据刷新 ====================
 
 async function refreshData(silent) {
-  if (isRefreshing) return;
+  // 允许多个 silent 刷新排队，但非 silent 刷新不可重复
+  if (!silent && isRefreshing) return;
   isRefreshing = true;
 
-  const codes = getHoldingCodes();
+  try {
+    const codes = getHoldingCodes();
 
-  if (codes.length === 0) {
-    // 没有基金时也刷新 UI（显示空状态）
-    fundDataCache = {};
-    renderAll(fundDataCache);
-    isRefreshing = false;
-    updateRefreshInfo('点击下方按钮添加基金');
-    setRefreshingUI(false);
-    return;
-  }
-
-  if (!silent) {
-    setRefreshingUI(true);
-    updateRefreshInfo('正在刷新...');
-  }
-
-  const result = await fetchAllFundsData(codes, (loaded, total) => {
-    if (!silent) {
-      updateRefreshInfo(`刷新中 ${loaded}/${total}`);
+    if (codes.length === 0) {
+      fundDataCache = {};
+      renderAll(fundDataCache);
+      updateRefreshInfo('点击下方按钮添加基金');
+      setRefreshingUI(false);
+      return;
     }
-  });
 
-  // 合并数据（保留上次成功的缓存）
-  fundDataCache = { ...fundDataCache, ...result.data };
+    if (!silent) {
+      setRefreshingUI(true);
+      updateRefreshInfo('正在刷新...');
+    }
 
-  // 如果有错误，显示提示
-  const errorCodes = Object.keys(result.errors);
-  if (errorCodes.length > 0 && !silent) {
-    const firstError = result.errors[errorCodes[0]];
-    showToast(`${errorCodes.length} 只基金加载失败: ${firstError}`, 'error');
+    const result = await fetchAllFundsData(codes, (loaded, total) => {
+      if (!silent) {
+        updateRefreshInfo(`刷新中 ${loaded}/${total}`);
+      }
+    });
+
+    // 合并数据（保留上次成功的缓存）
+    fundDataCache = { ...fundDataCache, ...result.data };
+
+    // 显示错误提示（新添加的基金静默失败时也提示）
+    const errorCodes = Object.keys(result.errors);
+    if (errorCodes.length > 0) {
+      const firstError = result.errors[errorCodes[0]];
+      showToast(`${errorCodes.length} 只基金加载失败: ${firstError}`, 'error');
+    }
+
+    renderAll(fundDataCache);
+
+    const now = new Date();
+    const timeStr = now.getHours().toString().padStart(2, '0') + ':' +
+                     now.getMinutes().toString().padStart(2, '0') + ':' +
+                     now.getSeconds().toString().padStart(2, '0');
+    const successCount = Object.keys(result.data).length;
+    updateRefreshInfo(`已更新 ${timeStr} · ${successCount}/${codes.length} 成功`);
+    setRefreshingUI(false);
+  } finally {
+    // 确保 isRefreshing 总会被重置
+    isRefreshing = false;
   }
-
-  renderAll(fundDataCache);
-
-  const now = new Date();
-  const timeStr = now.getHours().toString().padStart(2, '0') + ':' +
-                   now.getMinutes().toString().padStart(2, '0') + ':' +
-                   now.getSeconds().toString().padStart(2, '0');
-  const successCount = Object.keys(result.data).length;
-  updateRefreshInfo(`已更新 ${timeStr} · ${successCount}/${codes.length} 成功`);
-  setRefreshingUI(false);
-  isRefreshing = false;
 }
 
 function renderAll(dataMap) {
@@ -210,6 +213,8 @@ async function handleFetchFund() {
 
   try {
     const data = await fetchFundData(code);
+    // 缓存查询结果，供保存后立即渲染使用
+    fundDataCache[code] = data;
     hint.textContent = `✅ ${data.name}`;
     hint.className = 'form-hint success';
     document.getElementById('holdingFields').style.display = 'block';
@@ -282,6 +287,9 @@ function handleSaveFund() {
 
   hideModal();
   renderGroupTabs();
+  // 立即用缓存数据渲染（显示卡片，即使数据暂未刷新）
+  renderAll(fundDataCache);
+  // 然后异步获取最新数据
   refreshData(true);
 }
 
@@ -423,6 +431,79 @@ window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () 
   }
 });
 
+// ==================== 下拉刷新 ====================
+
+let pullState = {
+  startY: 0,
+  currentY: 0,
+  isPulling: false,
+  isRefreshing: false,
+  threshold: 60 // 触发刷新的下拉距离
+};
+
+function initPullToRefresh() {
+  const pullIndicator = document.getElementById('pullIndicator');
+
+  document.addEventListener('touchstart', (e) => {
+    // 只在页面顶部且非刷新状态时才启用下拉
+    if (window.scrollY > 5 || pullState.isRefreshing) return;
+    pullState.startY = e.touches[0].clientY;
+    pullState.isPulling = true;
+  }, { passive: true });
+
+  document.addEventListener('touchmove', (e) => {
+    if (!pullState.isPulling) return;
+
+    pullState.currentY = e.touches[0].clientY;
+    const diff = pullState.currentY - pullState.startY;
+
+    // 只有向下拉才触发
+    if (diff > 20 && window.scrollY <= 2) {
+      pullIndicator.classList.add('pulling');
+      if (diff > pullState.threshold) {
+        pullIndicator.querySelector('.pull-text').textContent = '松开立即刷新';
+      } else {
+        pullIndicator.querySelector('.pull-text').textContent = '下拉刷新';
+      }
+    }
+  }, { passive: true });
+
+  document.addEventListener('touchend', () => {
+    if (!pullState.isPulling) return;
+
+    const diff = pullState.currentY - pullState.startY;
+    pullIndicator.classList.remove('pulling');
+
+    if (diff > pullState.threshold && window.scrollY <= 2) {
+      // 触发刷新
+      pullState.isRefreshing = true;
+      pullIndicator.classList.add('refreshing');
+      pullIndicator.querySelector('.pull-text').textContent = '正在刷新...';
+
+      refreshData(false).then(() => {
+        finishPullRefresh();
+      }).catch(() => {
+        finishPullRefresh();
+      });
+    }
+
+    pullState.isPulling = false;
+    pullState.startY = 0;
+    pullState.currentY = 0;
+  });
+}
+
+function finishPullRefresh() {
+  const pullIndicator = document.getElementById('pullIndicator');
+  pullState.isRefreshing = false;
+  pullIndicator.classList.remove('refreshing');
+  pullIndicator.querySelector('.pull-text').textContent = '下拉刷新';
+  showToast('刷新完成', 'success');
+}
+
 // ==================== 启动 ====================
 
-document.addEventListener('DOMContentLoaded', init);
+document.addEventListener('DOMContentLoaded', () => {
+  init();
+  initPullToRefresh();
+});
